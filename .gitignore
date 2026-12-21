@@ -1,0 +1,30 @@
+# === Rust / Tauri ===
+/target/
+src-tauri/target/
+src-tauri/gen/
+.cargo/
+
+# === React / Node ===
+node_modules/
+dist/
+build/
+.vite/
+out/
+
+# === C# sidecar ===
+sidecar/bin/
+sidecar/obj/
+*.user
+*.suo
+.vs/
+*.dll
+*.exe
+
+# === Общие ===
+.env
+.env.local
+*.log
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
