@@ -1,0 +1,2 @@
+C:\Users\User\Desktop\projectGG\secpc\sidecar\SecpcSidecar\bin\Release\net10.0\win-x64\publish\SecpcSidecar.pdb
+C:\Users\User\Desktop\projectGG\secpc\sidecar\SecpcSidecar\bin\Release\net10.0\win-x64\publish\SecpcSidecar.exe
