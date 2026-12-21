@@ -1,0 +1,3 @@
+Kitzuro uses third-party components under MIT license:
+- LibreHardwareMonitor (C# sidecar) — MIT
+- PC part database from docyx/pc-part-dataset — MIT
