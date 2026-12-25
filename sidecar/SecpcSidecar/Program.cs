@@ -1,105 +1,534 @@
-﻿using System.Text.Json;
+﻿using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Linq;
+using System.Security.Principal;
+using System.Text.Json;
 using LibreHardwareMonitor.Hardware;
 
-var computer = new Computer
-{
-    IsCpuEnabled = true,
-    IsGpuEnabled = true,
-    IsMemoryEnabled = true,
-    IsMotherboardEnabled = true,
-    IsStorageEnabled = true,
-};
+namespace SecpcSidecar;
 
-computer.Open();
-
-while (Console.ReadLine() is not null)
+internal class Program
 {
-    try
+    private static readonly DateTime StartTime = DateTime.UtcNow;
+
+    private static readonly JsonSerializerOptions JsonOptions = new()
     {
-        computer.Accept(new UpdateVisitor());
+        WriteIndented = false
+    };
 
-        float? FindTemp(HardwareType type, params string[] keywords)
+    private static Computer? _computer;
+
+    private static readonly UpdateVisitor Visitor = new();
+
+    private static int Main(string[] args)
+    {
+        try
         {
-            var sensors = computer.Hardware
-                .Where(h => h.HardwareType == type)
-                .SelectMany(h => h.Sensors)
-                .Where(s => s.SensorType == SensorType.Temperature && s.Value.HasValue)
-                .ToArray();
+            _computer = new Computer
+            {
+                IsCpuEnabled = true,
+                IsGpuEnabled = true,
+                IsMemoryEnabled = true,
+                IsStorageEnabled = true,
+                IsMotherboardEnabled = true,
+                IsNetworkEnabled = false,
+                IsControllerEnabled = false
+            };
 
-            var s = sensors.FirstOrDefault(x => keywords.Any(k => x.Name.Contains(k, StringComparison.OrdinalIgnoreCase)))
-                    ?? sensors.FirstOrDefault();
-            return s?.Value;
+            _computer.Open();
+
+            Log("LibreHardwareMonitor initialized.");
+
+            RunLoop();
+
+            return 0;
         }
-
-        float? FindLoad(HardwareType type, SensorType st)
+        catch (Exception ex)
         {
-            var sensors = computer.Hardware
-                .Where(h => h.HardwareType == type)
-                .SelectMany(h => h.Sensors)
-                .Where(s => s.SensorType == st && s.Value.HasValue)
-                .ToArray();
-            return sensors.FirstOrDefault()?.Value;
+            Log($"Fatal error: {ex}");
+            return 1;
         }
-
-        var cpuHw = computer.Hardware.FirstOrDefault(h => h.HardwareType == HardwareType.Cpu);
-        var gpuHw = computer.Hardware.FirstOrDefault(h =>
-            h.HardwareType == HardwareType.GpuNvidia || h.HardwareType == HardwareType.GpuAmd);
-        var mbHw = computer.Hardware.FirstOrDefault(h => h.HardwareType == HardwareType.Motherboard);
-
-        var cpuName = cpuHw?.Name ?? "Unknown CPU";
-        var gpuName = gpuHw?.Name ?? "Unknown GPU";
-
-        var mbName = mbHw?.Name;
-        if (string.IsNullOrWhiteSpace(mbName))
-            mbName = mbHw?.SubHardware.FirstOrDefault()?.Name;
-        if (string.IsNullOrWhiteSpace(mbName))
-            mbName = "Unknown Motherboard";
-
-        var disks = computer.Hardware
-            .Where(h => h.HardwareType == HardwareType.Storage)
-            .Select(h => h.Name)
-            .ToArray();
-
-        var cpuTemp = FindTemp(HardwareType.Cpu, "Package", "Tctl", "Tdie", "Core");
-        var gpuTemp = FindTemp(HardwareType.GpuNvidia, "GPU Core", "Temperature")
-                   ?? FindTemp(HardwareType.GpuAmd, "GPU Core", "Temperature");
-        var gpuLoad = FindLoad(HardwareType.GpuNvidia, SensorType.Load)
-                   ?? FindLoad(HardwareType.GpuAmd, SensorType.Load);
-        var diskTemp = FindTemp(HardwareType.Storage, "Temperature");
-
-        var response = new
+        finally
         {
-            cpu_temp = cpuTemp ?? 0,
-            gpu_temp = gpuTemp ?? 0,
-            gpu_load = gpuLoad ?? 0,
-            disk_temp = diskTemp ?? 0,
-            cpu_name = cpuName,
-            gpu_name = gpuName,
-            motherboard_name = mbName,
-            disks = disks
-        };
+            try
+            {
+                _computer?.Close();
+                Log("LibreHardwareMonitor closed.");
+            }
+            catch (Exception ex)
+            {
+                Log($"Shutdown error: {ex.Message}");
+            }
+        }
+    }
 
-        Console.WriteLine(JsonSerializer.Serialize(response));
+    private static void RunLoop()
+    {
+        while (true)
+        {
+            string? line = Console.ReadLine();
+
+            if (line == null)
+                break;
+
+            try
+            {
+                string command = string.IsNullOrWhiteSpace(line)
+                    ? "snapshot"
+                    : ReadCommand(line);
+
+                if (command != "ping")
+                    _computer!.Accept(Visitor);
+
+                object result = command switch
+                {
+                    "ping" => GetPing(),
+                    "snapshot" => GetSnapshot(),
+                    "get_temps" => GetTemperatures(),
+                    "get_loads" => GetLoads(),
+                    "get_uptime" => GetUptime(),
+                    "diagnostics" => GetDiagnostics(),
+                    _ => new { error = $"Unknown command: {command}" }
+                };
+
+                WriteJson(result);
+            }
+            catch (Exception ex)
+            {
+                Log($"Request error: {ex}");
+                WriteJson(new { error = ex.Message });
+            }
+        }
+    }
+
+    private static string ReadCommand(string json)
+    {
+        using JsonDocument document = JsonDocument.Parse(json);
+
+        if (document.RootElement.ValueKind != JsonValueKind.Object)
+            throw new JsonException("Request must be a JSON object.");
+
+        if (!document.RootElement.TryGetProperty("cmd", out JsonElement cmd))
+            return "";
+
+        if (cmd.ValueKind != JsonValueKind.String)
+            throw new JsonException("'cmd' must be a string.");
+
+        return cmd.GetString() ?? "";
+    }
+
+    private static void WriteJson(object value)
+    {
+        Console.WriteLine(JsonSerializer.Serialize(value, JsonOptions));
         Console.Out.Flush();
     }
-    catch (Exception ex)
+
+    private static void Log(string message)
     {
-        Console.WriteLine(JsonSerializer.Serialize(new { error = ex.GetType().Name }));
-        Console.Out.Flush();
+        Console.Error.WriteLine($"[{DateTime.UtcNow:O}] {message}");
+        Console.Error.Flush();
+    }
+
+    private static object GetPing()
+    {
+        return new
+        {
+            status = "ok",
+            admin = IsAdmin()
+        };
+    }
+
+    private static object GetUptime()
+    {
+        return new
+        {
+            uptime = (int)(DateTime.UtcNow - StartTime).TotalSeconds
+        };
+    }
+
+    private static bool IsAdmin()
+    {
+        try
+        {
+            using WindowsIdentity identity = WindowsIdentity.GetCurrent();
+            WindowsPrincipal principal = new(identity);
+
+            return principal.IsInRole(
+                WindowsBuiltInRole.Administrator
+            );
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    // SNAPSHOT
+
+    private static object GetSnapshot()
+    {
+        Computer computer = _computer!;
+
+        float? cpuTemp = FindBestSensor(
+            computer,
+            HardwareType.Cpu,
+            SensorType.Temperature,
+            "CPU Package", "Package", "Tctl", "Tdie", "Core"
+        );
+
+        float? gpuTemp = FindGpuSensor(
+            computer,
+            SensorType.Temperature,
+            "GPU Core", "GPU Temperature", "Core"
+        );
+
+        float? cpuLoad = FindBestSensor(
+            computer,
+            HardwareType.Cpu,
+            SensorType.Load,
+            "CPU Total", "Total"
+        );
+
+        float? gpuLoad = FindGpuSensor(
+            computer,
+            SensorType.Load,
+            "GPU Core", "GPU"
+        );
+
+        float? ramLoad = FindBestSensor(
+            computer,
+            HardwareType.Memory,
+            SensorType.Load,
+            "Memory"
+        );
+
+        IHardware? cpu = FindHardware(computer, HardwareType.Cpu);
+        IHardware? gpu = FindGpuHardware(computer);
+        IHardware? motherboard = FindHardware(
+            computer,
+            HardwareType.Motherboard
+        );
+
+        List<DiskInfo> disks = GetDiskData(computer);
+
+        float? diskTemp = disks
+            .Select(d => d.Temperature)
+            .FirstOrDefault(value => value.HasValue);
+
+        return new
+        {
+            cpu_temp = cpuTemp,
+            gpu_temp = gpuTemp,
+            cpu_load = cpuLoad,
+            gpu_load = gpuLoad,
+            ram_load = ramLoad,
+            disk_temp = diskTemp,
+            cpu_name = cpu?.Name ?? "",
+            gpu_name = gpu?.Name ?? "",
+            motherboard_name = motherboard?.Name ?? "",
+            disks = disks
+        };
+    }
+
+    // TEMPERATURES
+
+    private static object GetTemperatures()
+    {
+        Computer computer = _computer!;
+
+        return new
+        {
+            cpu = FindBestSensor(
+                computer,
+                HardwareType.Cpu,
+                SensorType.Temperature,
+                "CPU Package", "Package", "Tctl", "Tdie", "Core"
+            ),
+
+            gpu = FindGpuSensor(
+                computer,
+                SensorType.Temperature,
+                "GPU Core", "GPU Temperature", "Core"
+            )
+        };
+    }
+
+    // LOADS
+
+    private static object GetLoads()
+    {
+        Computer computer = _computer!;
+
+        return new
+        {
+            cpu = FindBestSensor(
+                computer,
+                HardwareType.Cpu,
+                SensorType.Load,
+                "CPU Total", "Total"
+            ),
+
+            gpu = FindGpuSensor(
+                computer,
+                SensorType.Load,
+                "GPU Core", "GPU"
+            ),
+
+            ram = FindBestSensor(
+                computer,
+                HardwareType.Memory,
+                SensorType.Load,
+                "Memory"
+            )
+        };
+    }
+
+    // DIAGNOSTICS
+
+    private static object GetDiagnostics()
+    {
+        Computer computer = _computer!;
+
+        var result = new List<object>();
+
+        foreach (IHardware root in computer.Hardware)
+        {
+            foreach (IHardware hardware in GetHardwareTree(root))
+            {
+                var sensors = hardware.Sensors.Select(sensor => new
+                {
+                    name = sensor.Name,
+                    type = sensor.SensorType.ToString(),
+                    value = sensor.Value,
+                    identifier = sensor.Identifier.ToString()
+                }).ToList();
+
+                result.Add(new
+                {
+                    hardware = hardware.Name,
+                    hardware_type = hardware.HardwareType.ToString(),
+                    sensors
+                });
+            }
+        }
+
+        return new
+        {
+            admin = IsAdmin(),
+            hardware = result
+        };
+    }
+
+    // HARDWARE ENUMERATION
+
+    private static IEnumerable<IHardware> GetHardwareTree(
+        IHardware hardware)
+    {
+        yield return hardware;
+
+        foreach (IHardware subHardware in hardware.SubHardware)
+        {
+            foreach (IHardware nested in GetHardwareTree(subHardware))
+                yield return nested;
+        }
+    }
+
+    private static IEnumerable<(HardwareType Type, ISensor Sensor)>
+        GetAllSensors(Computer computer)
+    {
+        foreach (IHardware rootHardware in computer.Hardware)
+        {
+            foreach (IHardware hardware in GetHardwareTree(rootHardware))
+            {
+                foreach (ISensor sensor in hardware.Sensors)
+                {
+                    yield return (rootHardware.HardwareType, sensor);
+                }
+            }
+        }
+    }
+
+    // GPU
+
+    private static bool IsGpuType(HardwareType type)
+    {
+        return type == HardwareType.GpuNvidia
+            || type == HardwareType.GpuAmd
+            || type == HardwareType.GpuIntel;
+    }
+
+    private static IHardware? FindGpuHardware(Computer computer)
+    {
+        return computer.Hardware.FirstOrDefault(
+            hardware => IsGpuType(hardware.HardwareType)
+        );
+    }
+
+    private static float? FindGpuSensor(
+        Computer computer,
+        SensorType sensorType,
+        params string[] keywords)
+    {
+        var sensors = GetAllSensors(computer)
+            .Where(item =>
+                IsGpuType(item.Type) &&
+                item.Sensor.SensorType == sensorType &&
+                item.Sensor.Value.HasValue
+            )
+            .Select(item => item.Sensor)
+            .ToList();
+
+        return FindByKeywords(sensors, keywords);
+    }
+
+    // GENERAL SENSOR SEARCH
+
+    private static float? FindBestSensor(
+        Computer computer,
+        HardwareType hardwareType,
+        SensorType sensorType,
+        params string[] keywords)
+    {
+        var sensors = GetAllSensors(computer)
+            .Where(item =>
+                item.Type == hardwareType &&
+                item.Sensor.SensorType == sensorType &&
+                item.Sensor.Value.HasValue
+            )
+            .Select(item => item.Sensor)
+            .ToList();
+
+        return FindByKeywords(sensors, keywords);
+    }
+
+    private static float? FindByKeywords(
+        List<ISensor> sensors,
+        string[] keywords)
+    {
+        foreach (string keyword in keywords)
+        {
+            ISensor? match = sensors.FirstOrDefault(sensor =>
+                string.Equals(
+                    sensor.Name,
+                    keyword,
+                    StringComparison.OrdinalIgnoreCase
+                )
+            );
+
+            if (match != null)
+                return match.Value;
+        }
+
+        foreach (string keyword in keywords)
+        {
+            ISensor? match = sensors.FirstOrDefault(sensor =>
+                sensor.Name.Contains(
+                    keyword,
+                    StringComparison.OrdinalIgnoreCase
+                )
+            );
+
+            if (match != null)
+                return match.Value;
+        }
+
+        return null;
+    }
+
+    // HARDWARE LOOKUP
+
+    private static IHardware? FindHardware(
+        Computer computer,
+        HardwareType type)
+    {
+        return computer.Hardware.FirstOrDefault(
+            hardware => hardware.HardwareType == type
+        );
+    }
+
+    // STORAGE
+
+    private static List<DiskInfo> GetDiskData(Computer computer)
+    {
+        var result = new List<DiskInfo>();
+
+        foreach (IHardware hardware in computer.Hardware)
+        {
+            if (hardware.HardwareType != HardwareType.Storage)
+                continue;
+
+            var allSensors = GetHardwareTree(hardware)
+                .SelectMany(item => item.Sensors)
+                .ToList();
+
+            ISensor? temperatureSensor = allSensors.FirstOrDefault(sensor =>
+                sensor.SensorType == SensorType.Temperature &&
+                sensor.Value.HasValue
+            );
+
+            ISensor? usedSpaceSensor = allSensors.FirstOrDefault(sensor =>
+                sensor.SensorType == SensorType.Load &&
+                sensor.Value.HasValue &&
+                sensor.Name.Contains(
+                    "Used Space",
+                    StringComparison.OrdinalIgnoreCase
+                )
+            );
+
+            result.Add(new DiskInfo
+            {
+                Name = hardware.Name,
+
+                Temperature = temperatureSensor?.Value,
+                TemperatureSensorName = temperatureSensor?.Name ?? "",
+
+                UsedSpace = usedSpaceSensor?.Value,
+                UsedSpaceSensorName = usedSpaceSensor?.Name ?? ""
+            });
+        }
+
+        return result;
     }
 }
 
-computer.Close();
+// DATA MODELS
 
-sealed class UpdateVisitor : IVisitor
+internal sealed class DiskInfo
 {
-    public void VisitComputer(IComputer computer) => computer.Traverse(this);
+    public string Name { get; set; } = "";
+
+    public float? Temperature { get; set; }
+
+    public string TemperatureSensorName { get; set; } = "";
+
+    public float? UsedSpace { get; set; }
+
+    public string UsedSpaceSensorName { get; set; } = "";
+}
+
+// LIBREHARDWAREMONITOR UPDATE VISITOR
+
+internal sealed class UpdateVisitor : IVisitor
+{
+    public void VisitComputer(IComputer computer)
+    {
+        computer.Traverse(this);
+    }
+
     public void VisitHardware(IHardware hardware)
     {
         hardware.Update();
-        foreach (var sub in hardware.SubHardware)
-            sub.Accept(this);
+
+        foreach (IHardware subHardware in hardware.SubHardware)
+            subHardware.Accept(this);
     }
-    public void VisitSensor(ISensor sensor) { }
-    public void VisitParameter(IParameter parameter) { }
+
+    public void VisitSensor(ISensor sensor)
+    {
+    }
+
+    public void VisitParameter(IParameter parameter)
+    {
+    }
 }

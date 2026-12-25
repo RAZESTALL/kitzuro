@@ -1,0 +1,4 @@
+C:\Users\User\Desktop\kitzuro\sidecar\SecpcSidecar\bin\Release\net8.0\win-x64\publish\kitzuro-sidecar.pdb
+C:\Users\User\Desktop\kitzuro\sidecar\SecpcSidecar\bin\Release\net8.0\win-x64\publish\MonoPosixHelper.dll
+C:\Users\User\Desktop\kitzuro\sidecar\SecpcSidecar\bin\Release\net8.0\win-x64\publish\libMonoPosixHelper.dll
+C:\Users\User\Desktop\kitzuro\sidecar\SecpcSidecar\bin\Release\net8.0\win-x64\publish\kitzuro-sidecar.exe
